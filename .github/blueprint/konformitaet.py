@@ -12,7 +12,8 @@
     … --issue --melden                                            (Workflow) Ergebnis an den Blueprint melden (#109)
     … --markdown                                                  Bericht als Markdown
     … --issue                                                     (Workflow) Issue anlegen/aktualisieren bzw. schliessen
-    … --seite site/einstellungen.html                             (Workflow pages) Seite «Repository-Einstellungen» (#169)
+    … --seite site/einstellungen.html                             (Workflow pages) Seite «Repository-Einstellungen» (#169),
+                                                                  dazu Version und Neuerungen auf index.html (#261)
 
 Auch über «apply.py --ziel ../projekt --pruefen». Stufen je Regel: bestanden, nicht bestanden, nicht anwendbar,
 nicht prüfbar (z. B. ohne gh-Anmeldung oder ohne API). Exit 1, wenn eine Regel nicht bestanden ist.
@@ -32,6 +33,8 @@ Pflichtregeln (Gruppen):
 - Schutz: Standard-Branch und Versions-Tags per Ruleset geschützt, Pflicht-Prüfungen vor dem Merge (wie
   [repository] branch_schutz und pflicht_pruefungen); fehlt das, wirkt «Einstellungen anwenden» nicht (Secret)
 - KI-Übergabe: AGENTS.md mit Abschnitt «GitHub-Ablauf», docs/UEBERGABE.md, docs/PROJEKTSTAND.md
+- KI-Agenten (#219): Workflows mit Modellaufruf nur von Hand gestartet, MCP-Server nur von der Liste; geschützte Pfade
+  nur mit Bestätigung (Gruppe Schutz)
 - Blueprint: Konfiguration mit beantworteter Start-Checkliste und ohne unbekannte Einstellungen (vom Blueprint aus,
   #143), Blueprint-Dateien vollständig übernommen (.github/blueprint/DATEIEN, #139), Actions auf Commit-SHA gepinnt
   (öffentlich)
@@ -42,6 +45,7 @@ import argparse
 import base64
 import datetime
 import difflib
+import html as html_modul
 import json
 import os
 import re
@@ -56,6 +60,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+import issue_status  # noqa: E402  (Versions-Meilensteine, #244)
 import release  # noqa: E402  (SemVer, Versionsdatei, Release-Gate)
 
 BESTANDEN, NICHT, NA, OFFEN = "bestanden", "nicht bestanden", "nicht anwendbar", "nicht prüfbar"
@@ -87,24 +92,36 @@ class LocalFiles:
 
 
 class RemoteFiles:
-    """Dateien über die Contents-API (Standard-Branch)."""
+    """Dateien über die Contents-API (Standard-Branch). Jeder Pfad wird nur einmal abgefragt (#242): die Regeln lesen
+    dieselben Workflows mehrfach. Gemerkt werden Inhalte und «nicht vorhanden»; andere Fehler (API-Limit, kein Zugriff)
+    nicht, damit ein späterer Zugriff erneut fragt."""
     def __init__(self, repo: str):
-        self.repo = repo
+        self.repo, self.cache = repo, {}
+
+    def _contents(self, rel: str):
+        if rel not in self.cache:
+            try:
+                self.cache[rel] = gh(f"repos/{self.repo}/contents/{urllib.parse.quote(rel)}")
+            except RuntimeError as e:
+                if "HTTP 404" not in str(e):
+                    raise
+                self.cache[rel] = e
+        data = self.cache[rel]
+        if isinstance(data, RuntimeError):
+            raise RuntimeError(str(data))
+        return data
 
     def read(self, rel: str) -> str | None:
         try:
-            data = gh(f"repos/{self.repo}/contents/{urllib.parse.quote(rel)}")
+            return self.read_streng(rel)
         except RuntimeError:
             return None
-        if not isinstance(data, dict) or data.get("type") != "file":
-            return None
-        return base64.b64decode(data.get("content", "")).decode("utf-8", "replace")
 
     def read_streng(self, rel: str) -> str | None:
         """Wie read, aber None nur, wenn die Datei nachweislich fehlt (HTTP 404); jeder andere Fehler (API-Limit,
         kein Zugriff) wirft RuntimeError – sonst gälte ein Projekt fälschlich als nicht eingerichtet (#115)."""
         try:
-            data = gh(f"repos/{self.repo}/contents/{urllib.parse.quote(rel)}")
+            data = self._contents(rel)
         except RuntimeError as e:
             if "HTTP 404" in str(e):
                 return None
@@ -115,7 +132,7 @@ class RemoteFiles:
 
     def listdir(self, rel: str) -> list[str]:
         try:
-            data = gh(f"repos/{self.repo}/contents/{urllib.parse.quote(rel)}")
+            data = self._contents(rel)
         except RuntimeError:
             return []
         return sorted(x["name"] for x in data if x.get("type") == "file") if isinstance(data, list) else []
@@ -319,7 +336,7 @@ def check_issues(cfg: dict, files, gh_: GitHub | None) -> list[dict]:
         titles = {m["title"] for m in ms}
         want = SAMMLUNGEN if cfg.get("meilensteine", {}).get("sammlungen", True) else []
         miss = [t for t in want if t not in titles]
-        rel = [t for t in titles if re.match(r"^\d+\.\d+\.\d+", t)]
+        rel = [t for t in titles if re.match(r"^\d+\.\d+\.\d+", t) or issue_status.VERSIONS_MEILENSTEIN.match(t)]   # auch je Modul (#244)
         hint = ("fehlt: " + ", ".join(miss)) if miss else ("kein Release-Meilenstein «X.Y.Z – Thema»" if not rel else "")
         out.append(_result(g, "Meilensteine (Sammlungen und Release)", NICHT if miss or not rel else BESTANDEN, hint))
         out.append(check_kurztext(ms))
@@ -330,7 +347,8 @@ KURZTEXT = re.compile(r"^\d+\.\d+\.\d+\s*[–—-]\s*\S")
 
 
 def check_kurztext(meilensteine: list[dict]) -> dict:
-    """Offene Release-Meilensteine heissen «X.Y.Z – Kurztext zum Hauptfokus» (#211, docs/GITHUB-ABLAUF.md §7, M2)."""
+    """Offene Release-Meilensteine heissen «X.Y.Z – Kurztext zum Hauptfokus» (#211, docs/GITHUB-ABLAUF.md §7, M2).
+    Bei Meilensteinen je Modul («Escola-API 1.20.0», #244) nennt das Modul den Inhalt; der Kurztext ist freiwillig."""
     regel = "Release-Meilensteine mit Kurztext"
     offen = [str(m.get("title", "")) for m in meilensteine if m.get("state", "open") == "open"
              and re.match(r"^\d+\.\d+\.\d+(?:\s|$)", str(m.get("title", "")))]
@@ -341,37 +359,6 @@ def check_kurztext(meilensteine: list[dict]) -> dict:
         return _result("Issues und Meilensteine", regel, NICHT, "ohne Kurztext: " + ", ".join(f"«{t}»" for t in ohne[:5])
                        + " – Titel «X.Y.Z – Hauptfokus» setzen (M2)")
     return _result("Issues und Meilensteine", regel, BESTANDEN, ", ".join(f"«{t}»" for t in offen[:3]))
-
-
-def check_renovate(cfg: dict, files) -> list[dict]:
-    """Renovate für interne Pakete (#129): renovate.json nennt jedes Paket, dependabot.yml nimmt es aus."""
-    pakete = [str(p).strip() for p in cfg.get("renovate", {}).get("pakete", []) if str(p).strip()]
-    if not pakete:
-        return []
-    g = "Abhängigkeiten"
-    text = files.read("renovate.json") or files.read(".github/renovate.json")
-    try:
-        daten = json.loads(text) if text else None
-    except json.JSONDecodeError:
-        daten = None
-    genannt = {n for r in (daten or {}).get("packageRules", []) if r.get("enabled", True)
-               for n in r.get("matchPackageNames", [])}
-    fehlt = [p for p in pakete if p not in genannt]
-    out = [_result(g, "Renovate für interne Pakete", NICHT if daten is None or fehlt else BESTANDEN,
-                   "renovate.json fehlt oder ist ungültig – apply.py anwenden" if daten is None else
-                   ("nicht in renovate.json: " + ", ".join(fehlt)) if fehlt else ", ".join(pakete))]
-    dep = files.read(".github/dependabot.yml") or ""
-    # Nur Ökosysteme ausser github-actions können interne Pakete vorschlagen; ohne sie gibt es keine doppelten PRs (#147)
-    oeko = [o for o in re.findall(r'package-ecosystem:\s*["\']?([\w-]+)', dep) if o != "github-actions"]
-    doppelt = [p for p in pakete if f'dependency-name: "{p}"' not in dep and f"dependency-name: {p}" not in dep]
-    if dep and not oeko:
-        out.append(_result(g, "Dependabot nimmt interne Pakete aus", BESTANDEN,
-                           "nicht anwendbar – Dependabot hat (noch) kein Paket-Ökosystem"))
-        return out
-    out.append(_result(g, "Dependabot nimmt interne Pakete aus", NICHT if dep and doppelt else BESTANDEN,
-                       ("ohne «ignore» in .github/dependabot.yml: " + ", ".join(doppelt) + " – doppelte PRs") if dep and doppelt
-                       else ""))
-    return out
 
 
 def check_versioning(cfg: dict, files) -> list[dict]:
@@ -531,6 +518,14 @@ def check_schutz(cfg: dict, gh_: GitHub | None) -> list[dict]:
         fehlt = [c for c in pflicht if c not in vorhanden]
         out.append(_result(g, "Pflicht-Prüfungen vor dem Merge", NICHT if fehlt else BESTANDEN,
                            (f"fehlt: {', '.join(fehlt)} – {SCHUTZ_HINWEIS}") if fehlt else ", ".join(pflicht)))
+    pfade = cfg.get("geschuetzte_pfade", {})
+    if pfade.get("aktiv") and pfade.get("pflicht"):        # #219, KW5
+        verlangt = [rs for rs in branch for x in rs.get("rules", []) if x.get("type") == "required_status_checks"
+                    and "Geschützte Pfade" in {c.get("context") for c in x.get("parameters", {}).get("required_status_checks", [])}]
+        umgehbar = verlangt and all(rs.get("bypass_actors") for rs in verlangt)
+        out.append(_result(g, "Geschützte Pfade nur mit Bestätigung", BESTANDEN if verlangt and not umgehbar else NICHT,
+                           "" if verlangt and not umgehbar else ("Ruleset mit Ausnahmen (bypass) – entfernen" if umgehbar
+                                                                 else f"kein aktives Ruleset – {SCHUTZ_HINWEIS}")))
     return out
 
 
@@ -548,14 +543,23 @@ def erreichbar(url: str) -> bool | None:
 
 def check_pages(cfg: dict, info: dict | None, gh_: GitHub | None, fetch=erreichbar) -> list[dict]:
     """GitHub-Pages-Seite (#57): Pflicht in jedem Repository, auch privat (die Seite selbst ist dann öffentlich);
-    bei Schutzbedarf «vertraulich» oder «geheim» freiwillig (#94)."""
+    bei Schutzbedarf «vertraulich» oder «geheim» freiwillig (#94). Ausgeschaltet mit Begründung ([konformitaet]
+    abweichungen, Kennung «pages.aktiv»): bewusste Ausnahme. Ordner «docs» oder Wurzel: nicht bestanden (#221)."""
     g = "Pages"
+    aktiv = bool(cfg.get("pages", {}).get("aktiv"))
+    if aktiv and (problem := release.pages_ordner_problem(cfg)):
+        return [_result(g, "GitHub-Pages-Ordner ohne interne Doku", NICHT, f"{problem} – ordner = \"site\" setzen, "
+                        "apply.py ausführen und .github/workflows/pages.yml prüfen")]
+    grund = abweichungen(cfg).get("pages.aktiv")
     if info is None:
         return [_result(g, "GitHub-Pages-Seite", OFFEN, "GitHub nicht erreichbar")]
-    if not info.get("has_pages") and release.vertraulich(cfg) and not cfg.get("pages", {}).get("aktiv"):
+    if not info.get("has_pages") and not aktiv and grund:
+        return [_result(g, "GitHub-Pages-Seite", NA, f"bewusst ohne Seite: {grund}")]
+    if not info.get("has_pages") and release.vertraulich(cfg) and not aktiv:
         return [_result(g, "GitHub-Pages-Seite", NA, "Schutzbedarf vertraulich: freiwillig, weil die Seite öffentlich ist")]
     if not info.get("has_pages"):
-        hint = "[pages] aktiv = true setzen und apply.py ausführen" if not cfg.get("pages", {}).get("aktiv") else \
+        hint = ("[pages] aktiv = true setzen und apply.py ausführen; Ausnahme mit Begründung: [konformitaet] abweichungen "
+                "{ \"pages.aktiv\" = \"…\" }") if not aktiv else \
             "Pages ist nicht eingeschaltet – apply.py als Eigentümer:in bzw. «Einstellungen anwenden» (Secret)"
         return [_result(g, "GitHub-Pages-Seite", NICHT, hint)]
     data = gh_.get("pages") if gh_ else None
@@ -626,6 +630,10 @@ def schema_befunde(cfg: dict, vorlage: str) -> list[str]:
         werte = {}
     out = []
     for abschnitt, inhalt in cfg.items():
+        if abschnitt == "renovate" and abschnitt not in schema:      # entfallen (#223); leer steht er noch in Projekten
+            if isinstance(inhalt, dict) and inhalt.get("pakete"):
+                out.append("[renovate] ist entfallen – Pakete über Dependabot vorschlagen lassen und den Abschnitt entfernen")
+            continue
         if abschnitt not in schema:
             tipp = difflib.get_close_matches(abschnitt, list(schema), 1, 0.75)
             out.append(f"[{abschnitt}] ist unbekannt" + (f" – gemeint [{tipp[0]}]?" if tipp else ""))
@@ -719,6 +727,80 @@ def check_timeout(files) -> dict:
                        + (" …" if len(funde) > 6 else "") + " – GitHub bricht erst nach 6 Stunden ab "
                        "(docs/GITHUB-ABLAUF.md)")
     return _result("Blueprint", regel, BESTANDEN, "")
+
+
+MODELLAUFRUF = re.compile(
+    r"anthropics/claude-code|openai/codex-action|actions/ai-inference|google-github-actions/run-gemini|"
+    r"api\.anthropic\.com|api\.openai\.com|api\.mistral\.ai|generativelanguage\.googleapis\.com|models\.github\.ai|"
+    r"\b(?:ANTHROPIC|OPENAI|MISTRAL|GEMINI)_API_KEY\b|CLAUDE_CODE_OAUTH_TOKEN|(?m:^\s+models:\s*read\b)|"
+    r"@anthropic-ai/claude-code|\bclaude\s+(?:-p|--print)\b", re.I)
+
+
+def ausloeser(text: str) -> set[str]:
+    """Namen der Auslöser eines Workflows («on:»), ein- oder mehrzeilig."""
+    on = _on_block(text)
+    if "\n" not in on.strip() and not re.match(r"\s*[\w-]+\s*:", on):
+        return set(re.findall(r"[a-z_]+", on.split("#")[0]))
+    zeilen = [z for z in on.splitlines() if z.strip() and not z.lstrip().startswith("#")]
+    tiefe = min((len(z) - len(z.lstrip()) for z in zeilen), default=0)
+    return {m.group(1) for z in zeilen if (m := re.match(rf"^ {{{tiefe}}}(?:-\s*)?['\"]?([a-z_]+)['\"]?\s*(?::|#|$)", z))}
+
+
+def check_ki_workflows(files) -> dict:
+    """KI in Workflows (#219, KW6): Läufe mit Modellaufruf nur von Hand gestartet, mit eigenen permissions und Zeitlimit."""
+    g, regel = "KI-Agenten", "KI in Workflows nur von Hand gestartet, mit wenig Rechten"
+    funde, anzahl = [], 0
+    for name in files.listdir(".github/workflows"):
+        text = files.read(f".github/workflows/{name}") or "" if name.endswith((".yml", ".yaml")) else ""
+        ohne_kommentar = "\n".join(z for z in text.splitlines() if not z.lstrip().startswith("#"))
+        if not MODELLAUFRUF.search(ohne_kommentar):
+            continue
+        anzahl += 1
+        if fremd := sorted(ausloeser(text) - {"workflow_dispatch", "workflow_call"}):
+            funde.append(f"{name}: startet durch {', '.join(fremd)}")
+        if not re.search(r"(?m)^\s*permissions\s*:", ohne_kommentar) or re.search(r"(?m)^\s*permissions\s*:\s*write-all", ohne_kommentar):
+            funde.append(f"{name}: ohne eigene permissions")
+        if ohne := jobs_ohne_timeout(text):
+            funde.append(f"{name}: ohne timeout-minutes ({', '.join(ohne)})")
+    if not anzahl:
+        return _result(g, regel, NA, "kein Workflow mit Modellaufruf")
+    return _result(g, regel, NICHT if funde else BESTANDEN, "; ".join(funde[:6]) + " – Regel KW6 in AGENTS.md" if funde else "")
+
+
+MCP_DATEIEN = (".mcp.json", ".vscode/mcp.json", ".cursor/mcp.json")
+
+
+def check_werkzeuge(cfg: dict, files) -> dict:
+    """Werkzeuge Dritter (#219, KW8): MCP-Server im Repository stehen mit fester Version in der Grundliste
+    (.github/blueprint/werkzeuge.toml) oder in [agenten] werkzeuge_zusatz. Connectors im Konto sieht die Prüfung nicht."""
+    g, regel = "KI-Agenten", "Werkzeuge Dritter (MCP) auf der Liste, mit fester Version"
+    try:
+        grund = tomllib.loads(files.read(".github/blueprint/werkzeuge.toml") or "").get("werkzeug", [])
+    except tomllib.TOMLDecodeError:
+        return _result(g, regel, NICHT, ".github/blueprint/werkzeuge.toml ist kein gültiges TOML")
+    zusatz = cfg.get("agenten", {}).get("werkzeuge_zusatz", []) or []
+    liste = {str(w.get("name")): str(w.get("version") or "") for w in [*grund, *zusatz] if isinstance(w, dict)}
+    funde, anzahl = [], 0
+    for datei in MCP_DATEIEN:
+        text = files.read(datei)
+        if text is None:
+            continue
+        try:
+            daten = json.loads(text)
+            server = {**(daten.get("mcpServers") or {}), **(daten.get("servers") or {})}
+        except (ValueError, AttributeError, TypeError):
+            funde.append(f"{datei}: nicht lesbar")
+            continue
+        for name, wert in server.items():
+            anzahl += 1
+            aufruf = json.dumps(wert, ensure_ascii=False)
+            if name not in liste:
+                funde.append(f"{datei}: «{name}» steht nicht auf der Liste")
+            elif not liste[name] or not re.search(rf"(?<![\w.]){re.escape(liste[name])}(?![\w.])", aufruf):
+                funde.append(f"{datei}: «{name}» ohne die zugelassene feste Version {liste[name] or '(fehlt in der Liste)'}")
+    if funde:
+        return _result(g, regel, NICHT, "; ".join(funde[:6]) + " – Regel KW8 in AGENTS.md")
+    return _result(g, regel, BESTANDEN if anzahl else NA, "" if anzahl else "keine MCP-Server im Repository")
 
 
 def _on_block(text: str) -> str:
@@ -921,6 +1003,30 @@ def check_pflichtseiten(cfg: dict, files) -> list[dict]:
     return [_result(g, regel, BESTANDEN, "W1–W8 als Seiten vorhanden")]
 
 
+def check_lokal(cfg: dict, files) -> dict:
+    """Hinweis (#246): Projekt mit Container, aber ohne den einheitlichen Einstieg docker/lokal.sh. Nie «nicht
+    bestanden»: er dient nur dem eigenen Rechner. [lokal] aktiv = false: bewusst ohne lokalen Container (Bibliothek)."""
+    regel = "Einheitlicher Einstieg für lokales Docker (docker/lokal.sh)"
+    aktiv = cfg.get("lokal", {}).get("aktiv", "auto")
+    if aktiv is False:
+        return _result("Blueprint", regel, NA, "kein lokaler Container ([lokal] aktiv = false)")
+    text = files.read("docker/lokal.sh")
+    if text is None:
+        wurzel = {*files.listdir("."), *(f"docker/{n}" for n in files.listdir("docker"))}
+        container = any(re.fullmatch(r"(docker/)?(Dockerfile|(docker-)?compose[\w.-]*\.ya?ml)", n) for n in wurzel)
+        if aktiv is not True and not container:
+            return _result("Blueprint", regel, NA, "kein Dockerfile und keine Compose-Datei gefunden")
+        return _result("Blueprint", regel, NA, "Hinweis: docker/lokal.sh fehlt – [lokal] in .github/blueprint.toml ausfüllen "
+                       "und apply.py ausführen; ohne lokalen Container aktiv = false (docs/GITHUB-ABLAUF.md §6)")
+    fehlt = [o for o in ("--ohne-pull", "--nur-bauen") if o not in text]
+    if "Bereit: " not in text:
+        fehlt.append("letzte Zeile «Bereit: …»")
+    if fehlt:
+        return _result("Blueprint", regel, NA, "Hinweis: docker/lokal.sh erfüllt den Vertrag nicht, es fehlt: "
+                       + ", ".join(fehlt) + " (docs/GITHUB-ABLAUF.md §6)")
+    return _result("Blueprint", regel, BESTANDEN, "docker/lokal.sh")
+
+
 def check_blueprint(cfg: dict | None, files, public: bool, blueprint_version: str) -> list[dict]:
     g = "Blueprint"
     if cfg is None:
@@ -967,6 +1073,7 @@ def check_blueprint(cfg: dict | None, files, public: bool, blueprint_version: st
     out.append(check_timeout(files))
     out.append(check_ci_sparen(files))
     out.append(check_referenz(cfg, files, stand))
+    out.append(check_lokal(cfg, files))
     pin = cfg.get("actions", {}).get("sha_pinning", "auto")
     needed = public if pin == "auto" else bool(pin)
     unpinned = []
@@ -992,8 +1099,9 @@ def run_checks(files, repo: str, blueprint_version: str = "", use_github: bool =
     base = check_blueprint(cfg, files, public, blueprint_version)
     cfg = cfg or {}
     return (check_about(cfg, info, repo) + check_documents(cfg, files, public, info) + check_issues(cfg, files, gh_)
-            + check_versioning(cfg, files) + check_renovate(cfg, files) + check_releases(files, info, gh_) + check_environments(cfg, gh_) + check_schutz(cfg, gh_)
+            + check_versioning(cfg, files) + check_releases(files, info, gh_) + check_environments(cfg, gh_) + check_schutz(cfg, gh_)
             + check_pages(cfg, info, gh_) + check_von_hand(cfg, repo, public) + check_handover(cfg, files)
+            + [check_ki_workflows(files), check_werkzeuge(cfg, files)]
             + check_sitemap(cfg, files) + check_pflichtseiten(cfg, files) + base)
 
 
@@ -1112,6 +1220,8 @@ def einstellungen_liste(cfg: dict, public: bool) -> list[dict]:
         ("Automatik", "Blueprint aktualisieren", "aktualisieren.workflow", True,
          cfg.get("aktualisieren", {}).get("workflow", True), ""),
         ("Automatik", "Update-Kanal", "aktualisieren.kanal", "stabil", cfg.get("aktualisieren", {}).get("kanal", "stabil"), ""),
+        ("Automatik", "Update-PR selbst mergen", "aktualisieren.auto_merge", True,
+         cfg.get("aktualisieren", {}).get("auto_merge", True), ""),
         ("Automatik", "Selbst gepflegte Blueprint-Dateien", "aktualisieren.eigene_dateien", [],
          list(cfg.get("aktualisieren", {}).get("eigene_dateien", [])), ""),
     ]
@@ -1247,9 +1357,88 @@ def seite_html(results: list[dict], repo: str, cfg: dict, public: bool, stand: s
 """
 
 
+NEU_START, NEU_ENDE = "<!-- blueprint:neuerungen -->", "<!-- /blueprint:neuerungen -->"
+
+
+def _inline(text: str) -> str:
+    """Markdown einer CHANGELOG-Zeile als HTML: escapen, `Code`, **fett**; Links nur als Text."""
+    t = html_modul.escape(re.sub(r"\[([^\]]+)\]\([^)\s]+\)", r"\1", text), quote=False)
+    t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
+
+
+def _kurz(text: str, hoechstens: int = 220) -> str:
+    """Ganze Sätze bis etwa 220 Zeichen, mindestens der erste."""
+    saetze = re.split(r"(?<=[.!?]) (?=[A-ZÄÖÜ«])", text)
+    out = saetze[0]
+    for s in saetze[1:]:
+        if len(out) + len(s) > hoechstens:
+            break
+        out += " " + s
+    return out
+
+
+def neuerungen_html(log: str, repo: str, public: bool, hoechstens: int = 5) -> str:
+    """Neueste freigegebene Version mit Datum und wichtigsten Neuerungen aus dem CHANGELOG (#261): «In Kürze», sonst die
+    ersten Punkte. Die Seite ist immer öffentlich: bei privaten Repositorys darum nur Version und Datum, ohne Link."""
+    m = re.search(r"(?m)^## \[(\d+\.\d+\.\d+)\](?:[^\n\d]*(\d{4})-(\d{2})-(\d{2}))?", log)
+    if not m:
+        return ""
+    v = m.group(1)
+    datum = f" vom {int(m.group(4))}.{int(m.group(3))}.{m.group(2)}" if m.group(2) else ""
+    teile = ["  <h2>Aktuelle Version</h2>", f"  <p><strong>Version {v}</strong>{datum}</p>"]
+    if public:
+        text = release.release_text(release.notes(log, v))
+        kurz = re.search(r"(?ms)^\*\*In Kürze:\*\*\s*(.+?)(?=\n\s*\n|\Z)", text)
+        punkte = re.findall(r"(?m)^[-*] (.+)$", text)
+        if kurz:
+            teile.append(f"  <p>{_inline(' '.join(kurz.group(1).split()))}</p>")
+        elif punkte:
+            teile += ["  <ul>", *[f"    <li>{_inline(_kurz(p))}</li>" for p in punkte[:hoechstens]], "  </ul>"]
+        if repo:
+            teile.append(f'  <p><a href="https://github.com/{repo}/blob/HEAD/CHANGELOG.md">Alle Änderungen</a></p>')
+    return "\n".join(teile) + "\n"
+
+
+def startseite_nachfuehren(text: str, neu: str) -> str | None:
+    """Startseite mit dem Block «Aktuelle Version» (#261): zwischen den Marken ersetzt, in der Projektseite aus dem Blueprint
+    sonst vor «Links» eingefügt. None: eigene Seite ohne Marken, sie bleibt unverändert."""
+    block = f"{NEU_START}\n{neu}{NEU_ENDE}"
+    a, e = text.find(NEU_START), text.find(NEU_ENDE)
+    if 0 <= a < e:
+        return text[:a] + block + text[e + len(NEU_ENDE):]
+    m = re.search(r"<h2>\s*Links\s*</h2>", text)
+    if "Projektseite aus dem GitHub-Blueprint" in text and m:
+        return text[:m.start()] + block + "\n  " + text[m.start():]
+    return None
+
+
+def startseite_schreiben(index: Path, cfg: dict, log: str, repo: str, public: bool) -> None:
+    """(Workflow pages) index.html vor dem Veröffentlichen nachführen; die Datei im Repository bleibt, wie sie ist (#261)."""
+    if not cfg.get("pages", {}).get("neuerungen", True) or release.vertraulich(cfg) or not index.is_file():
+        return
+    neu = neuerungen_html(log, repo, public)
+    if not neu:
+        print("Startseite: noch keine freigegebene Version im CHANGELOG")
+        return
+    text = startseite_nachfuehren(index.read_text(encoding="utf-8"), neu)
+    if text is None:
+        print(f"::notice title=Startseite::{index} ist eine eigene Seite ohne Marken – Version und Neuerungen nicht "
+              f"eingesetzt. Dafür an der gewünschten Stelle {NEU_START}{NEU_ENDE} einfügen.")
+        return
+    index.write_text(text, encoding="utf-8")
+    print(f"Startseite {index}: Version und Neuerungen eingesetzt")
+
+
 def seite_schreiben(ziel: Path, files, repo: str, bp_version: str, use_github: bool = True) -> int:
     """(Workflow pages) Seite erzeugen; Fehler halten den Deploy nie auf. [pages] einstellungen = false: keine Seite."""
     cfg = load_cfg(files) or {}
+    try:
+        info = GitHub(repo).info() if repo and use_github else None
+        public = bool(info) and not info.get("private", True)      # nicht lesbar: wie privat behandeln
+        startseite_schreiben(ziel.parent / "index.html", cfg, files.read("CHANGELOG.md") or "", repo, public)
+    except Exception as ex:                              # noqa: BLE001 – die Seite geht trotzdem online
+        print(f"::warning title=Startseite::nicht nachgeführt ({ex})")
     if not cfg.get("pages", {}).get("einstellungen", True):
         print("::notice title=Einstellungen-Seite::[pages] einstellungen = false – keine Seite")
         return 0
@@ -1378,6 +1567,155 @@ def letzte_meldung(repo: str) -> dict | None:
     return {"zeit": f"{zeit} UTC" if zeit else "", "anlass": anlass}
 
 
+# --- Betrieb: gescheiterte Meldungen, ausbleibende Updates, Ablauf der Tokens (#265–#267) ----------------------------
+
+TOKEN_WARNTAGE = 60            # «Konformität prüfen» läuft monatlich: so warnt mindestens ein Lauf rechtzeitig
+UNGUELTIG = "ungültig"
+SCHRITT_MELDUNG = "Meldung an den Blueprint gescheitert"      # Namen wie in konformitaet.yml: Ein ausgeführter
+SCHRITT_TOKEN = "Token bald ersetzen – "                      # Schritt ist der Befund, sonst ist er übersprungen
+
+
+def token_ablauf(token: str, repo: str) -> str:
+    """Ablaufdatum JJJJ-MM-TT eines Tokens aus der Antwort von GitHub, «ungültig» (abgelaufen oder gelöscht) oder leer
+    (ohne Ablauf bzw. nicht feststellbar). Der Wert des Tokens wird nie ausgegeben."""
+    if not token:
+        return ""
+    r = subprocess.run(["gh", "api", "-i", f"repos/{repo}"], capture_output=True, text=True, encoding="utf-8",
+                       env={**os.environ, "GH_TOKEN": token})
+    kopf = re.split(r"\r?\n\r?\n", r.stdout or "", maxsplit=1)[0]
+    if re.match(r"HTTP/\S+ 401\b", kopf) or (r.returncode != 0 and "HTTP 401" in (r.stderr or "")):
+        return UNGUELTIG
+    m = re.search(r"(?im)^github-authentication-token-expiration:\s*(\d{4}-\d{2}-\d{2})", kopf)
+    return m.group(1) if m else ""
+
+
+def token_faellig(ablauf: str, heute: datetime.date | None = None) -> bool:
+    """Läuft das Token in den nächsten 60 Tagen ab oder gilt es schon nicht mehr?"""
+    if not ablauf or ablauf == UNGUELTIG:
+        return bool(ablauf)
+    heute = heute or datetime.datetime.now(datetime.timezone.utc).date()
+    return (datetime.date.fromisoformat(ablauf) - heute).days <= TOKEN_WARNTAGE
+
+
+def ablauf_text(name: str, ablauf: str) -> str:
+    if ablauf == UNGUELTIG:
+        return f"{name}: gilt nicht mehr"
+    return f"{name}: " + (f"läuft am {ablauf} ab" if ablauf else "ohne Ablauf bzw. Ablauf nicht lesbar")
+
+
+def tokens_pruefen(repo: str, blueprint: str) -> list[str]:
+    """Namen der Secrets, die bald ablaufen oder nicht mehr gelten; das Datum steht im Protokoll des Laufs."""
+    admin, melde = os.environ.get("BLUEPRINT_ADMIN_TOKEN", ""), os.environ.get("BLUEPRINT_MELDE_TOKEN", "")
+    faellig = []
+    for name, token, ziel in (("BLUEPRINT_MELDE_TOKEN", melde if melde != admin else "", blueprint),
+                              ("BLUEPRINT_ADMIN_TOKEN", admin, repo)):
+        ablauf = token_ablauf(token, ziel)
+        if token:
+            print(ablauf_text(name, ablauf))
+        if token_faellig(ablauf):
+            faellig.append(name)
+    return faellig
+
+
+def ausgabe_schreiben(**werte: str) -> None:
+    """Ergebnisse für spätere Schritte des Workflows (GITHUB_OUTPUT)."""
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.writelines(f"{k}={w}\n" for k, w in werte.items())
+
+
+def letzter_lauf(repo: str, workflow: str) -> dict | None:
+    """Letzter Lauf eines Workflows; {} ohne Lauf; None, wenn es den Workflow nicht gibt. Andere Fehler: RuntimeError."""
+    try:
+        runs = (gh(f"repos/{repo}/actions/workflows/{workflow}/runs?per_page=1") or {}).get("workflow_runs") or []
+    except RuntimeError as e:
+        if "HTTP 404" in str(e):
+            return None
+        raise
+    return runs[0] if runs else {}
+
+
+GESCHEITERT = {"failure", "timed_out", "startup_failure"}
+
+
+def melde_hinweise(repo: str) -> list[str]:
+    """Kam die letzte Meldung des Projekts an (#265), und laufen seine Tokens bald ab (#267)? Abgelesen an den Schritten
+    des letzten Laufs von «Konformität prüfen»; Projekte vor 0.18.0 haben diese Schritte noch nicht."""
+    lauf = letzter_lauf(repo, "konformitaet.yml")
+    if not lauf or lauf.get("status") != "completed":
+        return []
+    tag = (lauf.get("created_at") or "")[:10]
+    if lauf.get("conclusion") in GESCHEITERT:
+        return [f"«Konformität prüfen» ist am {tag} gescheitert"]
+    jobs = (gh(f"repos/{repo}/actions/runs/{lauf['id']}/jobs?per_page=100") or {}).get("jobs") or []
+    namen = [s.get("name") or "" for j in jobs for s in j.get("steps") or [] if s.get("conclusion") == "success"]
+    return ([f"Meldung an den Blueprint ist am {tag} gescheitert"] if SCHRITT_MELDUNG in namen else []) \
+        + [f"{n[len(SCHRITT_TOKEN):]} läuft bald ab oder gilt nicht mehr (Lauf vom {tag})"
+           for n in namen if n.startswith(SCHRITT_TOKEN)]
+
+
+def update_hinweis(repo: str, cfg: dict, stand: str, bp_version: str, seit: str, heute: datetime.date | None = None) -> str:
+    """Warum bekommt ein Projekt mit älterem Stand keinen Update-PR (#266)? Leer, wenn einer offen ist, der nächste Lauf
+    nach der Veröffentlichung (seit) noch aussteht oder [aktualisieren] workflow = false gesetzt ist."""
+    if not bp_version or aktuell(stand, bp_version) or cfg.get("aktualisieren", {}).get("workflow", True) is False:
+        return ""
+    prs = gh(f"repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=100") or []
+    if any(((p.get("head") or {}).get("ref") or "").startswith("blueprint/") for p in prs):
+        return ""
+    lauf = letzter_lauf(repo, "blueprint-aktualisieren.yml")
+    if lauf is None:
+        return "Workflow «Blueprint aktualisieren» fehlt"
+    if not lauf:
+        return "«Blueprint aktualisieren» ist noch nie gelaufen"
+    tag = (lauf.get("created_at") or "")[:10]
+    if lauf.get("conclusion") in GESCHEITERT:
+        return f"«Blueprint aktualisieren» ist am {tag} gescheitert, kein Update-PR"
+    heute = heute or datetime.datetime.now(datetime.timezone.utc).date()
+    if tag and (heute - datetime.date.fromisoformat(tag)).days > 10:          # läuft sonst jeden Montag
+        return f"«Blueprint aktualisieren» läuft nicht mehr (zuletzt am {tag})"
+    if lauf.get("status") == "completed" and seit and tag > seit:
+        return f"kein Update-PR offen, obwohl «Blueprint aktualisieren» am {tag} lief"
+    return ""
+
+
+def betrieb_hinweise(repo: str, cfg: dict, stand: str, bp_version: str, seit: str) -> list[str]:
+    """Hinweise zu Update, Meldung und Tokens; was sich nicht lesen lässt, ergibt keinen Hinweis."""
+    out: list[str] = []
+    for pruefen in (lambda: [update_hinweis(repo, cfg, stand, bp_version, seit)], lambda: melde_hinweise(repo)):
+        try:
+            out += [h for h in pruefen() if h]
+        except RuntimeError as e:
+            print(f"Hinweise zu einem Projekt nicht lesbar ({str(e)[-40:]})", file=sys.stderr)
+    return out
+
+
+def release_datum(version: str) -> str:
+    """Datum einer Version aus dem CHANGELOG des Blueprints (JJJJ-MM-TT), sonst leer."""
+    log = ROOT / "CHANGELOG.md"
+    m = re.search(rf"(?m)^## \[{re.escape(version)}\]\D*(\d{{4}}-\d{{2}}-\d{{2}})",
+                  log.read_text(encoding="utf-8")) if version and log.exists() else None
+    return m.group(1) if m else ""
+
+
+PR_ALT_TAGE = 14
+
+
+def prs_offen(repo: str, jetzt: datetime.datetime | None = None) -> dict | None:
+    """Offene Pull Requests und davon länger als 14 Tage offene (#262); None, wenn nicht lesbar (dem Token fehlt bei
+    privaten Repositorys «Pull requests: Read»). Ab 100 offenen zählt die Abfrage nur die ältesten 100."""
+    try:
+        prs = gh(f"repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100") or []
+    except RuntimeError:
+        return None
+    grenze = (jetzt or datetime.datetime.now(datetime.timezone.utc)) - datetime.timedelta(days=PR_ALT_TAGE)
+    zeit = lambda p: datetime.datetime.fromisoformat(p["created_at"].replace("Z", "+00:00"))
+    return {"offen": len(prs), "alt": sum(1 for p in prs if zeit(p) < grenze)}
+
+
+def prs_text(prs: dict | None) -> str:
+    return f"{prs['alt']} von {prs['offen']}" if prs else "–"
+
+
 # --- Übersicht über alle Projekte (#53) ------------------------------------------------------------------------
 
 UEBERSICHT_MARK = "<!-- blueprint:uebersicht -->"
@@ -1389,7 +1727,7 @@ SEITE_PROJEKTE = "https://markuskeller8200.github.io/my-github-blueprint/projekt
 
 def uebersicht(owner: str, bp_version: str) -> list[dict]:
     """Je eigenem Repository: Sichtbarkeit, Blueprint-Stand, Zahlen und nicht bestandene Regeln."""
-    rows = []
+    rows, seit = [], release_datum(bp_version)
     for info in all_repo_infos(owner):
         repo = info["full_name"]
         files = RemoteFiles(repo)
@@ -1403,7 +1741,8 @@ def uebersicht(owner: str, bp_version: str) -> list[dict]:
         res = run_checks(files, repo, bp_version)
         rows.append({"repo": repo, "privat": bool(info.get("private")), "stand": stand[0] if stand else "",
                      "eingerichtet": True, "zahlen": counts(res), "offen": [r["regel"] for r in res if r["status"] == NICHT],
-                     "gemeldet": letzte_meldung(repo)})
+                     "gemeldet": letzte_meldung(repo), "prs": prs_offen(repo),
+                     "hinweise": betrieb_hinweise(repo, load_cfg(files) or {}, stand[0] if stand else "", bp_version, seit)})
     limit_pruefen()
     return rows
 
@@ -1420,7 +1759,8 @@ def limit_pruefen() -> None:
         raise RuntimeError(f"API-Limit erschöpft (wieder frei ab {zeit}) – Ergebnis unvollständig")
 
 
-def uebersicht_daten(rows: list[dict], bp_version: str, private: str = "zeigen", geprueft: str = "") -> dict:
+def uebersicht_daten(rows: list[dict], bp_version: str, private: str = "zeigen", geprueft: str = "",
+                     lese_ablauf: str = "") -> dict:
     """Übersicht als Daten (für die Webseite, #101); mit private = «anzahl» ohne Namen und Befunde privater Repos."""
     projekte = [r for r in rows if r.get("eingerichtet", True)]
     ohne = [r for r in rows if not r.get("eingerichtet", True)]
@@ -1429,10 +1769,14 @@ def uebersicht_daten(rows: list[dict], bp_version: str, private: str = "zeigen",
     return {
         "blueprint": bp_version, "vorab": vorabversion() if bp_version else "", "geprueft": geprueft,
         "projekte": [{"repo": r["repo"], "privat": r["privat"], "stand": r["stand"], "bestanden": r["zahlen"][BESTANDEN],
-                      "nicht": r["zahlen"][NICHT], "offen": r["offen"], "gemeldet": r.get("gemeldet")}
+                      "nicht": r["zahlen"][NICHT], "offen": r["offen"], "gemeldet": r.get("gemeldet"), "prs": r.get("prs"),
+                      "hinweise": r.get("hinweise") or []}
                      for r in projekte if zeigen(r)],
         "privat": {"anzahl": len(versteckt), "offen": sum(1 for r in versteckt if r["zahlen"][NICHT]),
-                   "alt": sum(1 for r in versteckt if bp_version and not aktuell(r["stand"], bp_version))},
+                   "alt": sum(1 for r in versteckt if bp_version and not aktuell(r["stand"], bp_version)),
+                   "prs_alt": sum((r.get("prs") or {}).get("alt", 0) for r in versteckt),
+                   "hinweise": sum(1 for r in versteckt if r.get("hinweise"))},
+        "lese_ablauf": lese_ablauf,
         "ohne": {"namen": [r["repo"] for r in ohne if zeigen(r)], "privat": sum(1 for r in ohne if not zeigen(r))},
     }
 
@@ -1442,7 +1786,8 @@ def daten_kommentar(daten: dict) -> str:
     return DATEN_MARK + json.dumps(daten, ensure_ascii=False, separators=(",", ":")).replace(">", "\\u003e") + " -->"
 
 
-def uebersicht_markdown(rows: list[dict], bp_version: str, private: str = "zeigen", geprueft: str = "") -> str:
+def uebersicht_markdown(rows: list[dict], bp_version: str, private: str = "zeigen", geprueft: str = "",
+                        lese_ablauf: str = "") -> str:
     """private = «zeigen» (alles) oder «anzahl» (private Repositorys nur gezählt – für öffentliche Ausgaben)."""
     alle = rows
     ohne = [r for r in rows if not r.get("eingerichtet", True)]
@@ -1461,18 +1806,27 @@ def uebersicht_markdown(rows: list[dict], bp_version: str, private: str = "zeige
     tab = "\n".join(
         f"| {r['repo']}{' 🔒' if r['privat'] else ''} | {r['stand'] or '–'}"
         f"{'' if not bp_version or aktuell(r['stand'], bp_version) else ' ⚠'} | {r['zahlen'][BESTANDEN]} | {r['zahlen'][NICHT]} | "
-        f"{kurz(r['offen']) or '–'} | {meldung(r)} |" for r in sichtbar)
+        f"{kurz(r['offen']) or '–'} | {prs_text(r.get('prs'))} | {meldung(r)} |" for r in sichtbar)
     teile = [UEBERSICHT_MARK, "## Projekte: Blueprint-Stand und Konformität", "",
              f"Aktueller Blueprint: **{bp_version or '?'}** · {len(rows)} Projekte, davon "
              f"{sum(1 for r in rows if r['zahlen'][NICHT])} mit offenen Pflichtregeln und "
              f"{sum(1 for r in rows if bp_version and not aktuell(r['stand'], bp_version))} nicht auf dem aktuellen Stand.", ""]
     if sichtbar:
-        teile += ["| Repository | Stand | bestanden | nicht bestanden | offene Regeln | letzte Meldung |",
-                  "|---|---|---|---|---|---|", tab, ""]
+        teile += [f"| Repository | Stand | bestanden | nicht bestanden | offene Regeln | PRs über {PR_ALT_TAGE} Tage | letzte Meldung |",
+                  "|---|---|---|---|---|---|---|", tab, ""]
+    zu_tun = [f"- {r['repo']}: {h}" for r in sichtbar for h in r.get("hinweise") or []]
+    if lese_ablauf:
+        zu_tun.insert(0, f"- my-github-blueprint: BLUEPRINT_LESE_TOKEN läuft am {lese_ablauf} ab")
+    if zu_tun:
+        teile += ["### Updates, Meldungen und Tokens", "", *zu_tun, ""]
     if versteckt:
         offen = sum(1 for r in versteckt if r["zahlen"][NICHT])
         alt = sum(1 for r in versteckt if bp_version and not aktuell(r["stand"], bp_version))
-        teile += [f"Dazu {len(versteckt)} private Repositorys ({offen} mit offenen Pflichtregeln, {alt} nicht aktuell) – "
+        prs_alt = sum((r.get("prs") or {}).get("alt", 0) for r in versteckt)
+        hinweise = sum(1 for r in versteckt if r.get("hinweise"))
+        teile += [f"Dazu {len(versteckt)} private Repositorys ({offen} mit offenen Pflichtregeln, {alt} nicht aktuell"
+                  + (f", {prs_alt} Pull Requests länger als {PR_ALT_TAGE} Tage offen" if prs_alt else "")
+                  + (f", {hinweise} mit Hinweisen zu Updates, Meldung oder Tokens" if hinweise else "") + ") – "
                   "Namen und Befunde hier nicht öffentlich. Vollständig lokal: "
                   "`python3 .github/blueprint/konformitaet.py --alle OWNER`.", ""]
     if ohne:
@@ -1484,7 +1838,7 @@ def uebersicht_markdown(rows: list[dict], bp_version: str, private: str = "zeige
               "Aktualisieren: `apply.py --ziel ../projekt --aktualisieren`."]
     if geprueft:
         teile += ["", f"Geprüft: {geprueft} · auch auf der Webseite: {SEITE_PROJEKTE}",
-                  "", daten_kommentar(uebersicht_daten(alle, bp_version, private, geprueft))]
+                  "", daten_kommentar(uebersicht_daten(alle, bp_version, private, geprueft, lese_ablauf))]
     return "\n".join(teile) + "\n"
 
 
@@ -1507,7 +1861,8 @@ def uebersicht_geaendert(alt: str, neu: str) -> bool:
 
 
 def hat_befunde(body: str) -> bool:
-    """Besteht mindestens ein Projekt (auch privat gezählt) Pflichtregeln nicht? Aus den Daten im Text (#105)."""
+    """Besteht mindestens ein Projekt (auch privat gezählt) Pflichtregeln nicht, oder gibt es Hinweise zu Updates,
+    Meldungen oder Tokens (#265–#267)? Aus den Daten im Text (#105)."""
     m = re.search(re.escape(DATEN_MARK) + r"(.*?) -->", body, re.S)
     if not m:
         return True                                    # ohne Daten lieber offen lassen
@@ -1515,7 +1870,9 @@ def hat_befunde(body: str) -> bool:
         d = json.loads(m.group(1))
     except json.JSONDecodeError:
         return True
-    return any(int(p.get("nicht", 0)) for p in d.get("projekte", [])) or int((d.get("privat") or {}).get("offen", 0)) > 0
+    privat = d.get("privat") or {}
+    return any(int(p.get("nicht", 0)) or p.get("hinweise") for p in d.get("projekte", [])) or bool(d.get("lese_ablauf")) \
+        or int(privat.get("offen", 0)) + int(privat.get("hinweise", 0)) > 0
 
 
 def publish_uebersicht(repo: str, body: str, label: str) -> None:
@@ -1619,6 +1976,14 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.alle:
+        actions = bool(os.environ.get("GITHUB_ACTIONS"))
+        ablauf = token_ablauf(os.environ.get("GH_TOKEN", ""), DEFAULT_BLUEPRINT) if actions else ""
+        if ablauf == UNGUELTIG:                        # sonst bliebe die Übersicht unbemerkt stehen (#267)
+            print("::error title=Projekte-Übersicht::BLUEPRINT_LESE_TOKEN gilt nicht mehr – Token erneuern und das Secret "
+                  "ersetzen.")
+            return 1
+        if actions:
+            print(ablauf_text("BLUEPRINT_LESE_TOKEN", ablauf), file=sys.stderr)
         try:
             rows = uebersicht(args.alle, bp_version)
         except RuntimeError as e:
@@ -1628,7 +1993,7 @@ def main(argv: list[str]) -> int:
             print(f"✗ {e}", file=sys.stderr)
             return 2
         geprueft = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        body = uebersicht_markdown(rows, bp_version, args.private, geprueft)
+        body = uebersicht_markdown(rows, bp_version, args.private, geprueft, ablauf if token_faellig(ablauf) else "")
         print(body)
         if args.datei:
             Path(args.datei).write_text(body, encoding="utf-8")
@@ -1666,9 +2031,10 @@ def main(argv: list[str]) -> int:
         info = GitHub(repo).info() or {}
         stand = ((files.read(".github/blueprint/VERSION") or "").split() or [""])[0]
         anlass = ANLASS.get(os.environ.get("GITHUB_EVENT_NAME", ""), "")
-        melden(cfg.get("einstellungen", {}).get("blueprint", "") or DEFAULT_BLUEPRINT,
-               melde_inhalt(repo, info.get("private", True), stand, results, anlass),
-               os.environ.get("BLUEPRINT_MELDE_TOKEN", ""))
+        blueprint = cfg.get("einstellungen", {}).get("blueprint", "") or DEFAULT_BLUEPRINT
+        ok = melden(blueprint, melde_inhalt(repo, info.get("private", True), stand, results, anlass),
+                    os.environ.get("BLUEPRINT_MELDE_TOKEN", ""))
+        ausgabe_schreiben(meldung="ok" if ok else "gescheitert", token=" ".join(tokens_pruefen(repo, blueprint)))
     if args.issue and repo:
         publish_issue(repo, results, cfg.get("konformitaet", {}).get("label", "blueprint"))
         return 0                                          # im Workflow meldet das Issue, nicht ein roter Lauf
