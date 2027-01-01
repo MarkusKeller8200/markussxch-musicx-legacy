@@ -33,6 +33,9 @@ Versionsnummer für einen bewusst freigegebenen Stand steht.
 - Der Workflow `issue-milestone.yml` ordnet neue Issues ohne Meilenstein nach ihrem Label der passenden Sammlung zu.
 - Release-Meilensteine heissen z. B. «0.2.0 – Thema». Jede offizielle Version hat einen gleichlautenden
   Meilenstein. Es gibt kein eigenes Planungs-Issue; die Issues im Meilenstein genügen.
+- Hat ein Projekt mehrere einzeln versionierte Module, sind auch Meilensteine je Modul erlaubt: «Escola-API 1.20.0»,
+  auf Wunsch mit «– Thema». Der Modulname ist ein Wort ohne Leerzeichen. Für das Release des Projekts selbst zählt nur
+  der Meilenstein ohne Modulnamen.
 - Meilensteine lassen sich mit Kommentaren `/milestone list|create|close|reopen|move` auf dem Admin-Issue verwalten
   (`.github/blueprint/MILESTONE-ADMIN.md`).
 
@@ -116,7 +119,7 @@ genau diesen Läufen, legt `SHA256SUMS.txt` dazu und prüft die Dateien auf Wuns
 fehlt sie, entsteht kein Release, bis sie verfügbar ist). Gibt es den Tag schon, aber kein Release, holt der nächste
 Lauf das Release zum Tag nach;
 Installer öffentlicher Repositorys bekommen einen Herkunftsnachweis, prüfbar mit
-`gh attestation verify DATEI --repo MarkusKeller8200/markussxch-musicx` (`release_dateien.herkunftsnachweis`). Mit
+`gh attestation verify DATEI --repo MarkusKeller8200/markussxch-musicx-legacy` (`release_dateien.herkunftsnachweis`). Mit
 `versionierung.vorabversionen_aufraeumen = true` verschwinden nach einer finalen Version die Release-Einträge ihrer
 Vorabversionen von der Releases-Seite; die Tags bleiben. Bei finalen Versionen führt
 `release.py set` die Tabelle «Unterstützte Versionen» in `SECURITY.md` nach.
@@ -235,25 +238,61 @@ Ins Projekt kommen nur die eingeschalteten Workflows; was sie tun, steht in `.gi
 Pull Requests anlegen, brauchen das Secret `BLUEPRINT_ADMIN_TOKEN`; ohne Secret melden sie nur einen Hinweis, weil der
 `GITHUB_TOKEN` keine Pull Requests anlegen darf.
 
-| Workflow                          | Was                                                                                                                                                                                                                                                                                                                                                                                                                                          | Schalter             |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| **pruefungen**                    | Prüfbefehl auf allen Zielsystemen; fehlgeschlagene Tests als Anmerkung (JUnit-XML von pytest, PHPUnit, Jest, Vitest, Maven, Playwright oder Textausgabe). Reine Doku-Änderungen überspringen die Tests, der Job `pruefungen` bleibt grün (Pflichtprüfung, `release_nach`).                                                                                                                                                                   | `[ci]`               |
-| **CodeQL erweitert**              | Code Scanning; Funde zusätzlich als Issues (`fehler`, `sicherheit`, `codeql`, `triage`, nächster Patch-Meilenstein). Behobene Funde schliessen ihr Issue. Bewusst akzeptierte Funde: Issue als «Nicht geplant» schliessen, dann wird es nicht neu angelegt. Ersetzt das Standard-Setup. PHP unterstützt CodeQL nicht. Reine Doku-Änderungen überspringen die Analyse (der Job `plan` bleibt grün); der wöchentliche Lauf prüft weiter alles. | `[codeql]`           |
-| **Fremdkomponenten prüfen**       | Monatlich: neue Versionen, Lizenzwechsel, archivierte Repositorys der verwendeten Bibliotheken (pypi, npm, Composer, NuGet, crates, GitHub) als ein Issue zum Abhaken.                                                                                                                                                                                                                                                                       | `[fremdkomponenten]` |
-| **Konformität prüfen**            | Monatlich die Pflichtregeln des Blueprints: About (Beschreibung, Website, Topics), README/CONTRIBUTING/SECURITY/CODE_OF_CONDUCT, Formulare, Labels und Meilensteine, Versionierung, Umgebungen, KI-Übergabe. Abweichungen in einem Issue (Label `blueprint`), das sich schliesst, sobald alles erfüllt ist.                                                                                                                                  | `[konformitaet]`     |
-| **Aufräumen**                     | Wöchentlich alte Workflow-Durchläufe löschen; von Hand erledigte Vorabversionen.                                                                                                                                                                                                                                                                                                                                                             | `[aufraeumen]`       |
-| **Branch aufräumen**              | Gemergte Branches löschen: nach dem Merge, sonntags und von Hand.                                                                                                                                                                                                                                                                                                                                                                            | immer                |
-| **Einstellungen anwenden**        | Nach einer Änderung an `.github/blueprint.toml` auf main die Repository-Einstellungen setzen (Secret `BLUEPRINT_ADMIN_TOKEN`).                                                                                                                                                                                                                                                                                                               | `[einstellungen]`    |
-| **Blueprint aktualisieren**       | Montags: neuer Blueprint-Stand als Pull Request mit Release-Notes; im Projekt angepasste Dateien als Konflikt (`.github/blueprint/DATEIEN`, Ausnahmen in `eigene_dateien`).                                                                                                                                                                                                                                                                  | `[aktualisieren]`    |
-| **Pakete aus Releases**           | Täglich: Pakete aus einem GitHub-Release oder eigene von npm, bei neuer Version als Pull Request mit den CHANGELOG-Einträgen.                                                                                                                                                                                                                                                                                                                | `[paket_releases]`   |
-| **Abhängigkeiten prüfen**         | Täglich und bei geänderter Sperrdatei: bekannte Lücken in `composer.lock`, `package-lock.json`, `requirements*.txt`. Ab `[sicherheit] audit_schwelle` rot; das Protokoll nennt nur Zahlen.                                                                                                                                                                                                                                                   | `[sicherheit] audit` |
-| **Renovate** (App, kein Workflow) | Interne Pakete aus eigenen Repositorys über `renovate.json`; Dependabot nimmt sie aus. Die Renovate-App wird von Hand installiert.                                                                                                                                                                                                                                                                                                           | `[renovate]`         |
+| Workflow                    | Was                                                                                                                                                                                                                                                                                                                                                                                                                                          | Schalter              |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| **pruefungen**              | Prüfbefehl auf allen Zielsystemen; fehlgeschlagene Tests als Anmerkung (JUnit-XML von pytest, PHPUnit, Jest, Vitest, Maven, Playwright oder Textausgabe). Reine Doku-Änderungen überspringen die Tests, der Job `pruefungen` bleibt grün (Pflichtprüfung, `release_nach`).                                                                                                                                                                   | `[ci]`                |
+| **CodeQL erweitert**        | Code Scanning; Funde zusätzlich als Issues (`fehler`, `sicherheit`, `codeql`, `triage`, nächster Patch-Meilenstein). Behobene Funde schliessen ihr Issue. Bewusst akzeptierte Funde: Issue als «Nicht geplant» schliessen, dann wird es nicht neu angelegt. Ersetzt das Standard-Setup. PHP unterstützt CodeQL nicht. Reine Doku-Änderungen überspringen die Analyse (der Job `plan` bleibt grün); der wöchentliche Lauf prüft weiter alles. | `[codeql]`            |
+| **Fremdkomponenten prüfen** | Monatlich: neue Versionen, Lizenzwechsel, archivierte Repositorys der verwendeten Bibliotheken (pypi, npm, Composer, NuGet, crates, GitHub) als ein Issue zum Abhaken.                                                                                                                                                                                                                                                                       | `[fremdkomponenten]`  |
+| **Konformität prüfen**      | Monatlich die Pflichtregeln des Blueprints: About (Beschreibung, Website, Topics), README/CONTRIBUTING/SECURITY/CODE_OF_CONDUCT, Formulare, Labels und Meilensteine, Versionierung, Umgebungen, KI-Übergabe. Abweichungen in einem Issue (Label `blueprint`), das sich schliesst, sobald alles erfüllt ist.                                                                                                                                  | `[konformitaet]`      |
+| **Aufräumen**               | Wöchentlich alte Workflow-Durchläufe löschen; von Hand erledigte Vorabversionen.                                                                                                                                                                                                                                                                                                                                                             | `[aufraeumen]`        |
+| **Branch aufräumen**        | Gemergte Branches löschen: nach dem Merge, sonntags und von Hand.                                                                                                                                                                                                                                                                                                                                                                            | immer                 |
+| **Einstellungen anwenden**  | Nach einer Änderung an `.github/blueprint.toml` auf main die Repository-Einstellungen setzen (Secret `BLUEPRINT_ADMIN_TOKEN`).                                                                                                                                                                                                                                                                                                               | `[einstellungen]`     |
+| **Blueprint aktualisieren** | Montags: neuer Blueprint-Stand als Pull Request mit Release-Notes; im Projekt angepasste Dateien als Konflikt (`.github/blueprint/DATEIEN`, Ausnahmen in `eigene_dateien`).                                                                                                                                                                                                                                                                  | `[aktualisieren]`     |
+| **Pakete aus Releases**     | Täglich: Pakete aus einem GitHub-Release oder eigene von npm, bei neuer Version als Pull Request mit den CHANGELOG-Einträgen.                                                                                                                                                                                                                                                                                                                | `[paket_releases]`    |
+| **Abhängigkeiten prüfen**   | Täglich und bei geänderter Sperrdatei: bekannte Lücken in `composer.lock`, `package-lock.json`, `requirements*.txt`. Ab `[sicherheit] audit_schwelle` rot; das Protokoll nennt nur Zahlen.                                                                                                                                                                                                                                                   | `[sicherheit] audit`  |
+| **geschuetzte-pfade**       | Pull Requests, die Workflows, Agentenregeln oder Werkzeug-Einstellungen ändern: Liste als Kommentar, Prüfung wartet auf `/geprueft <Code>` der verantwortlichen Person (Regel unten); Vorgabe aus.                                                                                                                                                                                                                                           | `[geschuetzte_pfade]` |
 
 **Regel – Sicherheitsupdates (Eilweg, #208):** Eine kritische Lücke in einem erreichbaren System wird innert 24 Stunden
 geschlossen: Update ausgerollt oder Dienst vom Netz. Sicherheitsupdates von Dependabot kommen ohne Wartefrist (die
 Wartefrist `cooldown_tage` gilt nur für gewöhnliche Updates). Den Pull Request sofort prüfen und mergen, Vorabversion
 bzw. Patch-Version ausrollen; nicht auf den Wochenlauf warten. Meldet «Abhängigkeiten prüfen» einen Fund ohne
 Dependabot-PR, das Paket von Hand aktualisieren. Einzelheiten zu Funden gehören nicht in öffentliche Issues.
+
+**Baustein – Composer in der CI (#245):** GitHub drosselt Downloads von Paketen gelegentlich kurz (HTTP 429). Die Action
+des Blueprints wiederholt den Befehl dann höchstens dreimal; jeder andere Fehler bricht sofort ab. Aufruf nach dem Einrichten
+von PHP, gepinnt auf den Commit einer Blueprint-Version; neue Stände bringt Dependabot:
+
+```yaml
+- uses: MarkusKeller8200/my-github-blueprint/.github/actions/composer@<Commit> # vX.Y.Z
+  with:
+    speicher: tests # Zwischenspeicher für Downloads; in Jobs mit Zugangsdaten weglassen
+```
+
+Weitere Angaben: `befehle` (einer je Zeile, Vorgabe `install --no-interaction --no-progress`) und `verzeichnis`.
+
+**Regel – geschützte Pfade (#219), Vorgabe aus:** Ein Agent nennt vor dem Merge jede geänderte geschützte Datei einzeln.
+Zusätzlich lässt sich mit `[geschuetzte_pfade] aktiv = true` eine Bestätigung auf GitHub verlangen: Ändert ein Pull Request auf den Hauptzweig Dateien, die Workflows, KI-Agenten oder
+Werkzeuge steuern, listet ein Kommentar sie auf, und die Prüfung «Geschützte Pfade» wartet. Die verantwortliche Person
+sieht die Änderungen durch und kommentiert **selbst auf GitHub** die angezeigte Zeile `/geprueft <Code>`; dann wird die
+Prüfung grün. Der Code gehört zum Inhalt dieser Dateien: Ändern sie sich, braucht es eine neue Bestätigung, bei anderen
+Änderungen gilt sie weiter. Kommentare über eine App (z. B. ein Agent mit demselben Konto) und bearbeitete Kommentare
+zählen nicht. Das gilt auch für Update-PRs des Blueprints und Dependabot-PRs für Actions.
+
+- Geschützt: `.github/workflows/`, `.github/actions/`, `.github/blueprint/`, `.github/blueprint.toml`, Dependabot,
+  `CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, Copilot-Hinweise, `.claude/`, MCP-Einstellungen, Dev-Container; weitere
+  Muster in `[geschuetzte_pfade] pfade`.
+- Mit `pflicht = true` verlangt ein eigenes Ruleset die Prüfung vor dem Merge, ohne Ausnahme für Admins. Direkte Pushes auf
+  den Hauptzweig sind damit gesperrt. Private Repositorys im Gratis-Plan kennen keine Rulesets: Dort ist die Prüfung nur
+  sichtbar.
+- Grenzen: Ein persönliches Token (PAT) in der Hand eines Agenten ist nicht erkennbar. Wer Schreibrecht hat, könnte im
+  eigenen Branch einen Workflow anlegen, der dieselbe Prüfung grün setzt. Deshalb vor dem Merge immer die Dateiliste ansehen.
+- Ausgelöst wird die Prüfung über den Workflow «geschuetzte-pfade-start»; ein Pull Request aus einem Fork braucht dafür
+  zuerst die Freigabe der Workflows.
+- Störung (die Prüfung erscheint nicht): Workflow «geschuetzte-pfade» von Hand starten, er prüft alle offenen Pull Requests.
+
+**Regel – Werkzeuge Dritter (#219):** MCP-Server im Repository (`.mcp.json`, `.vscode/mcp.json`, `.cursor/mcp.json`) stehen
+mit fester Version in der Grundliste `.github/blueprint/werkzeuge.toml` oder in `[agenten] werkzeuge_zusatz`; «Konformität
+prüfen» meldet alles andere. Connectors im Konto des Agenten sieht keine Prüfung; sie werden von Hand durchgesehen.
 
 **Regel – reine Doku-Änderungen:** Ändert ein Pull Request bzw. Push nur Dokumentation (`*.md`, `docs/**`, `LICENSE`,
 `.github/ISSUE_TEMPLATE/**`; anpassbar mit `doku_muster`), laufen weder Tests noch CodeQL-Analyse. Übersprungen wird im
@@ -281,6 +320,21 @@ Zeitplan und «Run workflow» prüfen immer alles. Fehlt der Schritt, meldet «K
 «Konformität prüfen» nennt Workflows mit Push auf allen Branches bzw. Pull-Request-Workflows ohne `concurrency` als
 Hinweis. `pruefungen` hält sich selbst an die Regeln: Im Entwurf läuft nur das erste Betriebssystem, mit
 `[ci] befehl_entwurf` ein schnellerer Befehl; Schalter `[ci] entwurf_schnell`.
+
+**Lokal in Docker (#246):** Hat das Projekt einen Container, gibt es für den eigenen Rechner überall denselben Einstieg
+`docker/lokal.sh` (Abschnitt `[lokal]`, unter Windows in der Git Bash). Nur mit erfundenen Daten; dev, test und prod
+behalten ihren Weg mit allen Prüfungen. Eigene Skripte für den Doppelklick rufen diesen Einstieg nur auf.
+
+| Punkt         | Vertrag                                                                                                   |
+| ------------- | --------------------------------------------------------------------------------------------------------- |
+| `--ohne-pull` | Baut den ausgecheckten Stand und ersetzt danach den Container. Holt nichts von GitHub.                    |
+| `--nur-bauen` | Baut nur das Image, der laufende Container bleibt unberührt.                                              |
+| Ablauf        | Keine Rückfrage, keine Tests und Prüfungen. Schlägt das Bauen fehl, läuft der bisherige Container weiter. |
+| Daten         | Volumes bleiben erhalten.                                                                                 |
+| Rückgabewert  | 0 nur, wenn der Container gesund läuft (bei `--nur-bauen`: wenn das Image gebaut ist).                    |
+| Letzte Zeile  | `Bereit: <Adresse> (Stand <Commit>)`                                                                      |
+
+Fehlt der Einstieg, meldet «Konformität prüfen» einen Hinweis. Bibliotheken ohne Container setzen `[lokal] aktiv = false`.
 
 **Regel – Zeitlimit je Job:** Jeder Job hat `timeout-minutes` (z. B. 15 für Tests, 5 für kleine Aufgaben). Ohne
 Zeitlimit bricht GitHub einen hängenden Schritt erst nach 6 Stunden ab und blockiert so Runner und Merge. «Konformität
@@ -393,12 +447,12 @@ Bedingungen für den Pull Request «Version X.Y.Z»:
 
 ### Issue schliessen
 
-| Nr. | Regel                                                                                                                                                                            |
-| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| I1  | Die Testliste ist vollständig abgehakt.                                                                                                                                          |
-| I2  | Kein Status-Label (`triage`, `_1`, `_2`, `_3`) mehr, insbesondere nicht `_3 Beta-Test`.                                                                                          |
-| I3  | Als erledigt geschlossen wird nur mit Versions-Meilenstein. Sammlungen (Fehler, Verbesserungen, Funktionen) bleiben als Vorrat; «Nicht geplant» und «Duplikat» sind ausgenommen. |
-| I4  | Referenzierte MD-Dateien (Konzept, Plan, Übergabe) zeigen den Stand nach der Umsetzung, bevor geschlossen wird.                                                                  |
+| Nr. | Regel                                                                                                                                                                                                                                |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| I1  | Die Testliste ist vollständig abgehakt.                                                                                                                                                                                              |
+| I2  | Kein Status-Label (`triage`, `_1`, `_2`, `_3`) mehr, insbesondere nicht `_3 Beta-Test`.                                                                                                                                              |
+| I3  | Als erledigt geschlossen wird nur mit Versions-Meilenstein («1.2.0 – Thema» oder je Modul «Escola-API 1.20.0»). Sammlungen (Fehler, Verbesserungen, Funktionen) bleiben als Vorrat; «Nicht geplant» und «Duplikat» sind ausgenommen. |
+| I4  | Referenzierte MD-Dateien (Konzept, Plan, Übergabe) zeigen den Stand nach der Umsetzung, bevor geschlossen wird.                                                                                                                      |
 
 ### Chat oder Thread abschliessen
 
@@ -417,7 +471,7 @@ Bedingungen für den Pull Request «Version X.Y.Z»:
 | M1     | Release-Workflow: kein Release, solange ein Issue offen ist oder auf `_3 Beta-Test` steht.                                                                                        |
 | M2, M7 | «Konformität prüfen» meldet offene Release-Meilensteine ohne Kurztext; der Release-Workflow erinnert beim Anlegen des Nachfolgers daran.                                          |
 | M8, M9 | Release-Workflow bzw. `release.py regel-pruefen`: Hinweis auf offene Pull Requests ohne Nachfolge-Meilenstein und nicht gemergte Branches ohne Pull Request (kein Abbruch).       |
-| M10    | Release-Workflow startet `pages.yml` nach jeder finalen Version.                                                                                                                  |
+| M10    | Release-Workflow startet `pages.yml` nach jeder finalen Version; die Startseite erhält Version und Neuerungen.                                                                    |
 | I1, I2 | `issue-status.yml`: offene Kästchen öffnen das Issue wieder; Status-Labels werden entfernt. Alte Fälle einmalig: `issue_status.py --bereinigen` (Probelauf), dann `--ausfuehren`. |
 | I3     | `issue-status.yml`: als erledigt geschlossen ohne Versions-Meilenstein → wieder geöffnet, mit Kommentar.                                                                          |
 | Modul  | Profil `eduksx-modul`: «Konformität prüfen» nennt fehlende Pflichtseiten W1–W8 als Hinweis (EduKSX-Architektur `docs/KONZEPT-MODULVORLAGE.md` §4.7).                              |
